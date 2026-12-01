@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import websockets
 import websockets.protocol
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosedOK, InvalidStatus
@@ -13,11 +14,14 @@ from websockets.frames import Close
 from websockets.http11 import Response
 
 from bolna.exceptions import SynthesizerError
-from bolna.synthesizer import deepgram_synthesizer, stream_synthesizer
+from bolna.synthesizer import stream_synthesizer
 from bolna.synthesizer.base_synthesizer import raise_if_rejected
 from bolna.synthesizer.cartesia_synthesizer import CartesiaSynthesizer
 from bolna.synthesizer.deepgram_synthesizer import DeepgramSynthesizer
+from bolna.synthesizer.elevenlabs_synthesizer import ElevenlabsSynthesizer
+from bolna.synthesizer.rime_synthesizer import RimeSynthesizer
 from bolna.synthesizer.sarvam_synthesizer import SarvamSynthesizer
+from bolna.synthesizer.smallest_synthesizer import SmallestSynthesizer
 from bolna.synthesizer.soniox_synthesizer import SonioxSynthesizer
 from bolna.synthesizer.stream_synthesizer import StreamSynthesizer
 from bolna.synthesizer.synthesizer_pool import SynthesizerPool
@@ -200,10 +204,12 @@ async def test_sarvam_rejections_end_the_call(code, message):
     assert message in synth.connection_error
 
 
+def soniox():
+    return SonioxSynthesizer(voice="Adrian", synthesizer_key="test-key", stream=True, task_manager_instance=MagicMock())
+
+
 async def test_soniox_rejecting_the_key_ends_the_call():
-    synth = SonioxSynthesizer(
-        voice="Adrian", synthesizer_key="test-key", stream=True, task_manager_instance=MagicMock()
-    )
+    synth = soniox()
     rejection = {
         "stream_id": "s1",
         "error_type": "unauthenticated",
@@ -229,14 +235,60 @@ async def test_cartesia_out_of_credits_ends_the_call():
     assert synth.connection_error == "Cartesia rejected the request (402): Insufficient credits"
 
 
+def deepgram():
+    return DeepgramSynthesizer(voice_id="aura-2-thalia-en", voice="Thalia", synthesizer_key="test-key", stream=True)
+
+
+def rime():
+    return RimeSynthesizer(voice_id="astra", voice="Astra", model="mistv2", synthesizer_key="test-key", stream=True)
+
+
+def smallest():
+    return SmallestSynthesizer(voice_id="meher", synthesizer_key="test-key", stream=True)
+
+
+@pytest.mark.parametrize(
+    "make, provider",
+    [(deepgram, "Deepgram"), (rime, "Rime"), (smallest, "Smallest"), (sarvam, "Sarvam"), (soniox, "Soniox")],
+)
 @pytest.mark.parametrize("status, fatal", [(401, True), (402, True), (503, False)])
-async def test_deepgram_rejecting_the_handshake_ends_the_call(monkeypatch, status, fatal):
-    synth = DeepgramSynthesizer(voice_id="aura-2-thalia-en", voice="Thalia", synthesizer_key="test-key", stream=True)
+async def test_a_rejected_handshake_ends_the_call_with_the_providers_reason(monkeypatch, make, provider, status, fatal):
+    synth = make()
 
     async def reject(*args, **kwargs):
-        raise InvalidStatus(Response(status, "rejected", Headers()))
+        raise InvalidStatus(Response(status, "rejected", Headers(), b'{"detail": "Insufficient credits"}'))
 
-    monkeypatch.setattr(deepgram_synthesizer.websockets, "connect", reject)
+    monkeypatch.setattr(websockets, "connect", reject)
 
     assert await synth.establish_connection() is None
-    assert bool(synth.connection_error) is fatal
+    expected = f'{provider} rejected the request ({status}): {{"detail": "Insufficient credits"}}' if fatal else None
+    assert synth.connection_error == expected
+
+
+def elevenlabs():
+    return ElevenlabsSynthesizer(
+        voice="v", voice_id="vid", synthesizer_key="test-key", caching=False, task_manager_instance=MagicMock()
+    )
+
+
+ELEVENLABS_AUDIO = {"audio": "AAAA"}
+
+
+async def test_elevenlabs_running_out_of_quota_ends_the_call():
+    synth = elevenlabs()
+    quota = {"message": "This request exceeds your quota.", "error": "quota_exceeded", "code": 1008}
+
+    chunks = await received(synth, [quota, ELEVENLABS_AUDIO])
+
+    assert chunks == []
+    assert synth.connection_error == "ElevenLabs quota_exceeded: This request exceeds your quota."
+
+
+async def test_other_elevenlabs_errors_keep_the_call():
+    synth = elevenlabs()
+    idle = {"message": "No text input within the timeout.", "error": "input_timeout_exceeded", "code": 1008}
+
+    chunks = await received(synth, [idle, ELEVENLABS_AUDIO])
+
+    assert chunks == [(b"\x00\x00\x00", "")]
+    assert synth.connection_error is None

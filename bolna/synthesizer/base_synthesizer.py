@@ -14,10 +14,25 @@ logger = configure_logger(__name__)
 REJECTED_STATUSES = (401, 402, 403, 404)
 
 
+def rejection(provider, status, detail):
+    """The provider's reason when it rejects a request for good, or None when a retry may pass."""
+    if status in REJECTED_STATUSES:
+        return f"{provider} rejected the request ({status}): {detail}"
+    return None
+
+
 def raise_if_rejected(provider, status, detail):
     """End the call with the provider's reason when it rejects a request for good."""
-    if status in REJECTED_STATUSES:
-        raise SynthesizerError(f"{provider} rejected the request ({status}): {detail}", provider=provider)
+    reason = rejection(provider, status, detail)
+    if reason:
+        raise SynthesizerError(reason, provider=provider)
+
+
+def handshake_rejection(provider, error):
+    """The provider's reason when it refused the socket handshake for good, or None when a redial may pass."""
+    response = getattr(error, "response", None)
+    body = (getattr(response, "body", None) or b"").decode(errors="replace").strip()
+    return rejection(provider, getattr(response, "status_code", None), body[:300] or error)
 
 
 class BaseSynthesizer:

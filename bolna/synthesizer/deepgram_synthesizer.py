@@ -10,7 +10,7 @@ import aiohttp
 import websockets
 from dotenv import load_dotenv
 
-from .base_synthesizer import REJECTED_STATUSES, raise_if_rejected
+from .base_synthesizer import handshake_rejection, raise_if_rejected
 from .stream_synthesizer import StreamSynthesizer
 from bolna.exceptions import SynthesizerError
 from bolna.constants import DEEPGRAM_AURA_2_SPEED_MAX, DEEPGRAM_AURA_2_SPEED_MIN
@@ -238,8 +238,7 @@ class DeepgramSynthesizer(StreamSynthesizer):
             return None
         except websockets.exceptions.InvalidStatus as e:
             logger.error(f"Deepgram TTS WebSocket rejected with status {e.response.status_code}: {e}")
-            if e.response.status_code in REJECTED_STATUSES:
-                self.connection_error = str(e)
+            self.connection_error = handshake_rejection("Deepgram", e) or self.connection_error
             return None
         except Exception as e:
             logger.error(f"Failed to connect to Deepgram TTS WebSocket: {e}")

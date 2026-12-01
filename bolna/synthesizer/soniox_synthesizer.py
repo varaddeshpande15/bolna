@@ -9,7 +9,7 @@ import aiohttp
 import websockets
 from websockets.exceptions import InvalidHandshake
 
-from .base_synthesizer import REJECTED_STATUSES, raise_if_rejected
+from .base_synthesizer import REJECTED_STATUSES, handshake_rejection, raise_if_rejected
 from .stream_synthesizer import StreamSynthesizer
 from bolna.exceptions import SynthesizerError
 from bolna.helpers.logger_config import configure_logger
@@ -208,8 +208,7 @@ class SonioxSynthesizer(StreamSynthesizer):
                 logger.error(f"Soniox TTS handshake failed: {e}")
             # A rejection will not fix itself on retry, so it is surfaced rather than left to
             # monitor_connection's failure budget.
-            if getattr(getattr(e, "response", None), "status_code", None) in REJECTED_STATUSES:
-                self.connection_error = str(e)
+            self.connection_error = handshake_rejection("Soniox", e) or self.connection_error
         except Exception as e:
             logger.error(f"Failed to connect to Soniox TTS: {e}")
         return None

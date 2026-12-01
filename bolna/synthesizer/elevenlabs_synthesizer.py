@@ -25,6 +25,9 @@ logger = configure_logger(__name__)
 # PCM rates ElevenLabs renders natively.
 NATIVE_PCM_RATES = (16000, 22050, 24000, 44100)
 
+# Socket errors that fail every turn for the rest of the call; they arrive on a socket that already served.
+REJECTED_SOCKET_ERRORS = ("quota_exceeded",)
+
 # Left to split a reply itself, ElevenLabs can cut mid-sentence and repeat or garble the word at the cut.
 SENTENCE_END = re.compile(r"""[।॥。！？؟۔]+["'”’)]*|[?!.]+["'”’)]*(?=\s|$)""")
 CLAUSE_BREAKS = ",，、،;"
@@ -482,6 +485,10 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                 # Before the ignore check: a rejection that lands on an interrupted context still has to drop them.
                 if data.get("error") and self._drop_rejected_dictionaries(data.get("error"), data.get("message")):
                     continue
+                if data.get("error") in REJECTED_SOCKET_ERRORS:
+                    logger.error(f"ElevenLabs rejected the stream: {data}")
+                    self.connection_error = f"ElevenLabs {data['error']}: {data.get('message')}"
+                    return
                 if ctx in self.context_ids_to_ignore:
                     continue
 
