@@ -365,8 +365,11 @@ class GeminiLiveS2S(BaseS2SProvider):
         responses, self._pending_tool_results = self._pending_tool_results, []
         # Gemini resumes generating on its own once the results land, so there is no
         # separate trigger the way OpenAI needs response.create.
-        await self._send({"toolResponse": {"functionResponses": responses}})
-        self._pending_tool_calls.difference_update(response["id"] for response in responses)
+        try:
+            await self._send({"toolResponse": {"functionResponses": responses}})
+        finally:
+            # Released even when the send fails, or user turns would be held for the rest of the call.
+            self._pending_tool_calls.difference_update(response["id"] for response in responses)
         self._answering_tool_results = True
 
     def wants_tool_filler(self, name: str) -> bool:

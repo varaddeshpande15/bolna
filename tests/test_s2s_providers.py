@@ -736,6 +736,19 @@ class TestGeminiPendingToolCalls:
         await self._receive(provider, [{"toolCallCancellation": {"ids": ["c1"]}}])
         assert self._texts(provider) == ["[The user pressed the keypad digits: 9]"]
 
+    async def test_a_result_that_fails_to_send_still_releases_the_call(self):
+        provider = make_gemini()
+        provider._ws = FakeWS()
+        await self._receive(provider, [{"toolCall": {"functionCalls": [{"name": "book", "id": "c1", "args": {}}]}}])
+        provider._ws.send = AsyncMock(side_effect=websockets.ConnectionClosed(None, None))
+        await provider.send_function_result("c1", "book", "{}")
+        with pytest.raises(websockets.ConnectionClosed):
+            await provider.commit_function_results()
+
+        provider._ws = FakeWS()
+        await provider.send_dtmf("8")
+        assert self._texts(provider) == ["[The user pressed the keypad digits: 8]"]
+
     async def test_turns_go_straight_out_with_no_call_pending(self):
         provider = make_gemini()
         provider._ws = FakeWS()

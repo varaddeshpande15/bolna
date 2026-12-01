@@ -694,6 +694,33 @@ class TestHangupAndFillerParity:
         assert [next(iter(frame)) for frame in gemini._ws.sent] == ["toolResponse", "clientContent"]
         assert "42" in gemini._ws.sent[1]["clientContent"]["turns"][0]["parts"][0]["text"]
 
+    @pytest.mark.parametrize(
+        "tool_name, fail",
+        [
+            ("book", "_s2s_before_tool_request"),
+            (WEB_SEARCH_FUNCTION_NAME, "_run_web_search"),
+            ("transfer_call", "_execute_transfer_call_webhook"),
+        ],
+    )
+    async def test_a_gemini_tool_that_raises_still_answers_the_model(self, tool_name, fail):
+        # Without a result the model stays paused on the call and held keypresses never go out.
+        tm = self._tool_tm()
+        setattr(tm, fail, AsyncMock(side_effect=RuntimeError("backend down")))
+        gemini = attach_gemini(tm, [{"toolCall": {"functionCalls": [{"name": tool_name, "id": "c1", "args": {}}]}}])
+        [call] = [event async for event in gemini._receive_events_impl()]
+        await gemini.send_dtmf("7")
+
+        with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
+            await tm._s2s_execute_tool(call)
+
+        [response] = gemini._ws.sent[0]["toolResponse"]["functionResponses"]
+        assert response["id"] == "c1"
+        assert response["response"] == {"status": "error", "message": "backend down"}
+
+        gemini._ws.frames = [{"serverContent": {"turnComplete": True}}]
+        [event async for event in gemini._receive_events_impl()]
+        assert [next(iter(frame)) for frame in gemini._ws.sent] == ["toolResponse", "clientContent"]
+
     async def test_end_call_gets_no_filler(self):
         tm = make_tm()
         tm.call_hangup_message_config = None
@@ -941,6 +968,16 @@ class TestToolDispatch:
         assert tm.has_transfer is False
         assert await self._retry_transfer(tm) == "Transfer initiated; wait silently."
         tm._execute_transfer_call_webhook.assert_awaited_once()
+
+    async def test_transfer_that_fails_before_its_webhook_can_be_retried(self):
+        tm = self._transfer_tm()
+        tm._execute_transfer_call_webhook = AsyncMock(side_effect=RuntimeError("no call sid"))
+        with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
+            await tm._s2s_execute_tool(s2s_events.FunctionCall(name="transfer_call", call_id="c1", arguments="{}"))
+
+        assert json.loads(tm.tools["s2s"].send_function_result.await_args.args[2])["status"] == "error"
+        assert tm.has_transfer is False
+        assert await self._retry_transfer(tm) == "Transfer initiated; wait silently."
 
     async def test_transfer_cancelled_after_its_webhook_is_not_sent_again(self):
         tm = self._transfer_tm()
