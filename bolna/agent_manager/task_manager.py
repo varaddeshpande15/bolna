@@ -548,7 +548,6 @@ class TaskManager(BaseManager):
         self.sampling_rate = 24000
         self.conversation_ended = False
         self.has_transfer = False
-        self._transfer_webhook_sent = False
         self.hangup_triggered = False
         self.hangup_triggered_at = None
         self.hangup_decision_at = None
@@ -5586,7 +5585,6 @@ class TaskManager(BaseManager):
         )
 
         if self.tools["input"].io_provider == "default":
-            self._transfer_webhook_sent = True
             mock_response = (
                 f"This is a mocked response demonstrating a successful transfer of call to {call_transfer_number}"
             )
@@ -5677,8 +5675,6 @@ class TaskManager(BaseManager):
             try:
                 if customer_url:
                     await validate_outbound_url(url)
-                # From here the endpoint may have the transfer, whether or not a response comes back.
-                self._transfer_webhook_sent = True
                 async with session.post(url, json=payload, allow_redirects=not customer_url) as response:
                     response_text = await response.text()
                     logger.info(f"Response from the server after call transfer: {response_text}")
@@ -9724,7 +9720,7 @@ class TaskManager(BaseManager):
         message = self.call_hangup_message if not self.voicemail_handler.detected else ""
         if self.__is_s2s() and message and message.strip():
             self._s2s_hangup_after_response = True
-            await self.tools["s2s"].trigger_goodbye(f"Say exactly this, and nothing else: {message}")
+            await self.tools["s2s"].trigger_response(instructions=f"Say exactly this, and nothing else: {message}")
             # Our caller stops watching the call once this returns.
             self._s2s_track_task(asyncio.create_task(self._s2s_hangup_if_goodbye_never_comes()))
             return
@@ -10046,70 +10042,56 @@ class TaskManager(BaseManager):
             args = {}
 
         logger.info(f"S2S tool call: {tool_name} args={args}")
-        ends_call = tool_name.startswith(END_CALL_FUNCTION_PREFIX)
-        try:
-            convert_to_request_log(
-                json.dumps({"called_fun": tool_name, **args}),
-                meta_info,
-                self.s2s_model,
-                LogComponent.FUNCTION_CALL,
-                direction=LogDirection.REQUEST,
-                is_cached=False,
-                run_id=self.run_id,
-                tool_name=tool_name,
-            )
+        convert_to_request_log(
+            json.dumps({"called_fun": tool_name, **args}),
+            meta_info,
+            self.s2s_model,
+            LogComponent.FUNCTION_CALL,
+            direction=LogDirection.REQUEST,
+            is_cached=False,
+            run_id=self.run_id,
+            tool_name=tool_name,
+        )
 
-            if ends_call:
-                # A configured hangup message is the goodbye for an s2s call: there is no
-                # synthesizer to play it separately, so the model has to speak it.
-                goodbye = self.call_hangup_message
-                result = json.dumps(
-                    {
-                        "status": "success",
-                        "message": (
-                            f"Call is ending now. Say exactly this, and nothing else: {goodbye}"
-                            if goodbye and goodbye.strip()
-                            else "Call is ending now. Say a brief goodbye."
-                        ),
-                    }
-                )
-            elif tool_name.startswith("transfer_call"):
-                if self.has_transfer:
-                    result = json.dumps(
-                        {"status": "success", "message": "Transfer already in progress; wait silently."}
-                    )
-                else:
-                    self.has_transfer = True
-                    try:
-                        await self._s2s_before_tool_request(tool_name, args, params, meta_info)
-                        # param is the configured tool body, which is where call_transfer_number
-                        # lives; the model's own arguments go in as the response, same as the llm
-                        # path. Passing the arguments as both leaves the webhook no destination.
-                        await self._execute_transfer_call_webhook(
-                            tool_name, params.get("url"), params.get("param"), args, meta_info
-                        )
-                    except BaseException:
-                        # A retry may transfer only if this attempt never reached the endpoint; past
-                        # that point it would transfer the caller twice.
-                        if not self._transfer_webhook_sent:
-                            self.has_transfer = False
-                        raise
-                    result = json.dumps({"status": "success", "message": "Transfer initiated; wait silently."})
-            elif tool_name == WEB_SEARCH_FUNCTION_NAME and self.web_search_config is not None:
-                search_task = asyncio.create_task(self._run_web_search(args.get("query", ""), meta_info, event.call_id))
-                try:
-                    await self._s2s_before_tool_request(tool_name, args, params, meta_info)
-                    result = await search_task
-                finally:
-                    if not search_task.done():
-                        search_task.cancel()
+        ends_call = tool_name.startswith(END_CALL_FUNCTION_PREFIX)
+        if ends_call:
+            # A configured hangup message is the goodbye for an s2s call: there is no
+            # synthesizer to play it separately, so the model has to speak it.
+            goodbye = self.call_hangup_message
+            result = json.dumps(
+                {
+                    "status": "success",
+                    "message": (
+                        f"Call is ending now. Say exactly this, and nothing else: {goodbye}"
+                        if goodbye and goodbye.strip()
+                        else "Call is ending now. Say a brief goodbye."
+                    ),
+                }
+            )
+        elif tool_name.startswith("transfer_call"):
+            if self.has_transfer:
+                result = json.dumps({"status": "success", "message": "Transfer already in progress; wait silently."})
             else:
+                self.has_transfer = True
                 await self._s2s_before_tool_request(tool_name, args, params, meta_info)
-                result = await self._s2s_call_api_tool(tool_name, args, params, meta_info)
-        except Exception as e:
-            # The model stays paused on a blocking call until it gets a result, so a failure is answered too.
-            logger.error(f"S2S tool {tool_name} failed: {type(e).__name__}: {e}")
-            result = json.dumps({"status": "error", "message": str(e)})
+                # param is the configured tool body, which is where call_transfer_number
+                # lives; the model's own arguments go in as the response, same as the llm
+                # path. Passing the arguments as both leaves the webhook no destination.
+                await self._execute_transfer_call_webhook(
+                    tool_name, params.get("url"), params.get("param"), args, meta_info
+                )
+                result = json.dumps({"status": "success", "message": "Transfer initiated; wait silently."})
+        elif tool_name == WEB_SEARCH_FUNCTION_NAME and self.web_search_config is not None:
+            search_task = asyncio.create_task(self._run_web_search(args.get("query", ""), meta_info, event.call_id))
+            try:
+                await self._s2s_before_tool_request(tool_name, args, params, meta_info)
+                result = await search_task
+            finally:
+                if not search_task.done():
+                    search_task.cancel()
+        else:
+            await self._s2s_before_tool_request(tool_name, args, params, meta_info)
+            result = await self._s2s_call_api_tool(tool_name, args, params, meta_info)
 
         convert_to_request_log(
             result,
@@ -10139,7 +10121,7 @@ class TaskManager(BaseManager):
         # Without this the caller hears dead air for as long as the tool takes, and the
         # are-you-still-there watchdog fires into the gap.
         filler = compute_function_pre_call_message(self.language, tool_name, params.get("pre_call_message"))
-        if filler and self.tools["s2s"].wants_tool_filler(tool_name):
+        if filler and self.tools["s2s"].can_prompt_during_tool_call:
             await self.tools["s2s"].trigger_response(instructions=f"Say exactly this, and nothing else: {filler}")
 
     async def _s2s_call_api_tool(self, tool_name, args, params, meta_info):

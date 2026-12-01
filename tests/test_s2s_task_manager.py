@@ -18,39 +18,13 @@ from bolna.agent_manager.task_manager import TaskManager
 from bolna.constants import WEB_SEARCH_FUNCTION_NAME
 from bolna.enums import AudioPlaybackReason, HangupReason, TelephonyProvider
 from bolna.helpers.utils import pcm_to_ulaw
-from bolna.s2s import GeminiLiveS2S, OpenAIRealtimeS2S
+from bolna.s2s import GeminiLiveS2S
 from bolna.s2s import events as s2s_events
 from bolna.s2s.events import AudioEncoding, AudioFormat
 
 
 def _silence_pcm(samples=480):
     return b"\x00\x00" * samples
-
-
-class RecordingSocket:
-    """Records what an adapter sends and replays scripted server frames."""
-
-    def __init__(self, frames=()):
-        self.frames = list(frames)
-        self.sent = []
-
-    async def send(self, payload):
-        self.sent.append(json.loads(payload))
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if not self.frames:
-            raise StopAsyncIteration
-        return json.dumps(self.frames.pop(0))
-
-
-def attach_gemini(tm, frames=()):
-    gemini = GeminiLiveS2S(system_prompt="p", voice="Kore", model="gemini-3.1-flash-live-preview", api_key="k")
-    gemini._ws = RecordingSocket(frames)
-    tm.tools["s2s"] = gemini
-    return gemini
 
 
 def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, out_rate=24000, tools_params=None):
@@ -63,7 +37,6 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
     tm.conversation_ended = False
     tm.should_record = False
     tm.has_transfer = False
-    tm._transfer_webhook_sent = False
     tm.hangup_triggered = False
     tm._end_call_in_progress = False
     tm.hangup_detail = None
@@ -101,8 +74,7 @@ def make_tm(*, io_provider="plivo", web=False, turn_based=False, in_rate=24000, 
         send_function_result=AsyncMock(),
         commit_function_results=AsyncMock(),
         trigger_response=AsyncMock(),
-        trigger_goodbye=AsyncMock(),
-        wants_tool_filler=MagicMock(return_value=True),
+        can_prompt_during_tool_call=True,
     )
     output = SimpleNamespace(
         handle=AsyncMock(), handle_interruption=AsyncMock(), get_provider=MagicMock(return_value=io_provider)
@@ -610,20 +582,19 @@ class TestHangupAndFillerParity:
         tm.tools["s2s"].trigger_response.assert_awaited_once()
         assert "One moment." in tm.tools["s2s"].trigger_response.await_args.kwargs["instructions"]
 
-    def _tool_tm(self):
+    @pytest.mark.parametrize("tool_name", ["book", WEB_SEARCH_FUNCTION_NAME])
+    async def test_gemini_tool_call_is_answered_without_a_client_turn(self, tool_name):
+        # Any client turn would interrupt Gemini and cancel the call before its result lands.
         tm = make_tm(tools_params={"book": {"url": "https://api.example/book", "pre_call_message": "One moment."}})
         tm.language = "en"
         tm.web_search_config = SimpleNamespace(provider="openai")
         tm._run_web_search = AsyncMock(return_value="Search results")
         tm._start_api_call_detail = MagicMock(return_value={})
         tm._finalize_api_call_detail = MagicMock()
-        return tm
-
-    @pytest.mark.parametrize("tool_name", ["book", WEB_SEARCH_FUNCTION_NAME])
-    async def test_gemini_tool_call_is_answered_without_a_filler(self, tool_name):
-        # The filler is a client turn, which would cancel the call before its result lands.
-        tm = self._tool_tm()
-        gemini = attach_gemini(tm)
+        gemini = GeminiLiveS2S(system_prompt="p", voice="Kore", model="gemini-3.1-flash-live-preview", api_key="k")
+        gemini._ws = SimpleNamespace(sent=[])
+        gemini._ws.send = AsyncMock(side_effect=lambda payload: gemini._ws.sent.append(json.loads(payload)))
+        tm.tools["s2s"] = gemini
         with (
             patch("bolna.agent_manager.task_manager.convert_to_request_log"),
             patch(
@@ -635,91 +606,6 @@ class TestHangupAndFillerParity:
 
         assert [next(iter(frame)) for frame in gemini._ws.sent] == ["toolResponse"]
         assert gemini._ws.sent[0]["toolResponse"]["functionResponses"][0]["id"] == "c1"
-
-    async def test_openai_still_speaks_the_filler_before_the_result(self):
-        tm = self._tool_tm()
-        openai = OpenAIRealtimeS2S(system_prompt="p", voice="marin", model="gpt-realtime-2.1", api_key="k")
-        openai._ws = RecordingSocket()
-        tm.tools["s2s"] = openai
-        with (
-            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
-            patch(
-                "bolna.agent_manager.task_manager.trigger_api",
-                new=AsyncMock(return_value={"body": "{}", "status_code": 200}),
-            ),
-        ):
-            await tm._s2s_execute_tool(s2s_events.FunctionCall(name="book", call_id="c1", arguments="{}"))
-
-        assert [frame["type"] for frame in openai._ws.sent] == [
-            "response.create",
-            "conversation.item.create",
-            "response.create",
-        ]
-        assert "One moment." in openai._ws.sent[0]["response"]["instructions"]
-
-    async def test_dtmf_during_a_gemini_tool_reaches_the_model_after_it_answers(self):
-        tm = self._tool_tm()
-        gemini = attach_gemini(tm, [{"toolCall": {"functionCalls": [{"name": "book", "id": "c1", "args": {}}]}}])
-        [call] = [event async for event in gemini._receive_events_impl()]
-        release = asyncio.Event()
-
-        async def slow_api(**kwargs):
-            await release.wait()
-            return {"body": '{"booked": true}', "status_code": 200}
-
-        with (
-            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
-            patch("bolna.agent_manager.task_manager.trigger_api", new=slow_api),
-        ):
-            tool = asyncio.create_task(tm._s2s_execute_tool(call))
-            dtmf = asyncio.create_task(tm._s2s_dtmf_loop())
-            tm.queues["dtmf"].put_nowait("42")
-            await asyncio.sleep(0.05)
-            # A client turn now would make Gemini cancel the call the tool is answering.
-            assert gemini._ws.sent == []
-
-            release.set()
-            await tool
-            dtmf.cancel()
-
-        assert not tool.cancelled()
-        # Sent now, the keypress would cut off the model's answer to the result before it is heard.
-        assert [next(iter(frame)) for frame in gemini._ws.sent] == ["toolResponse"]
-
-        gemini._ws.frames = [
-            {"serverContent": {"outputTranscription": {"text": "Booked."}}},
-            {"serverContent": {"turnComplete": True}},
-        ]
-        [event async for event in gemini._receive_events_impl()]
-        assert [next(iter(frame)) for frame in gemini._ws.sent] == ["toolResponse", "clientContent"]
-        assert "42" in gemini._ws.sent[1]["clientContent"]["turns"][0]["parts"][0]["text"]
-
-    @pytest.mark.parametrize(
-        "tool_name, fail",
-        [
-            ("book", "_s2s_before_tool_request"),
-            (WEB_SEARCH_FUNCTION_NAME, "_run_web_search"),
-            ("transfer_call", "_execute_transfer_call_webhook"),
-        ],
-    )
-    async def test_a_gemini_tool_that_raises_still_answers_the_model(self, tool_name, fail):
-        # Without a result the model stays paused on the call and held keypresses never go out.
-        tm = self._tool_tm()
-        setattr(tm, fail, AsyncMock(side_effect=RuntimeError("backend down")))
-        gemini = attach_gemini(tm, [{"toolCall": {"functionCalls": [{"name": tool_name, "id": "c1", "args": {}}]}}])
-        [call] = [event async for event in gemini._receive_events_impl()]
-        await gemini.send_dtmf("7")
-
-        with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
-            await tm._s2s_execute_tool(call)
-
-        [response] = gemini._ws.sent[0]["toolResponse"]["functionResponses"]
-        assert response["id"] == "c1"
-        assert response["response"] == {"status": "error", "message": "backend down"}
-
-        gemini._ws.frames = [{"serverContent": {"turnComplete": True}}]
-        [event async for event in gemini._receive_events_impl()]
-        assert [next(iter(frame)) for frame in gemini._ws.sent] == ["toolResponse", "clientContent"]
 
     async def test_end_call_gets_no_filler(self):
         tm = make_tm()
@@ -749,7 +635,7 @@ class TestInactivityHangupParity:
         tm = self._make_tm("Thanks for calling, goodbye.")
         await tm._hangup_after_goodbye(HangupReason.INACTIVITY_TIMEOUT)
 
-        assert "Thanks for calling, goodbye." in tm.tools["s2s"].trigger_goodbye.await_args.args[0]
+        assert "Thanks for calling, goodbye." in tm.tools["s2s"].trigger_response.await_args.kwargs["instructions"]
         # Arming the flag is what ends the call, once, after the goodbye plays.
         assert tm._s2s_hangup_after_response is True
         # Calling it here would re-enter and trip the in-progress guard.
@@ -760,7 +646,7 @@ class TestInactivityHangupParity:
         tm = self._make_tm(None)
         await tm._hangup_after_goodbye(HangupReason.INACTIVITY_TIMEOUT)
 
-        tm.tools["s2s"].trigger_goodbye.assert_not_awaited()
+        tm.tools["s2s"].trigger_response.assert_not_awaited()
         tm.process_call_hangup.assert_awaited_once()
 
     async def test_voicemail_skips_the_goodbye(self):
@@ -769,23 +655,8 @@ class TestInactivityHangupParity:
         await tm._hangup_after_goodbye(HangupReason.INACTIVITY_TIMEOUT)
 
         # Talking to a machine, so no goodbye and no waiting for one.
-        tm.tools["s2s"].trigger_goodbye.assert_not_awaited()
+        tm.tools["s2s"].trigger_response.assert_not_awaited()
         tm.process_call_hangup.assert_awaited_once()
-
-    async def test_gemini_goodbye_goes_out_over_a_pending_tool_call(self):
-        # The call is ending, so the goodbye cannot wait on the tool.
-        tm = self._make_tm("Thanks for calling, goodbye.")
-        gemini = attach_gemini(tm, [{"toolCall": {"functionCalls": [{"name": "book", "id": "c1", "args": {}}]}}])
-        [event async for event in gemini._receive_events_impl()]
-        await gemini.send_dtmf("5")
-
-        await tm._hangup_after_goodbye(HangupReason.INACTIVITY_TIMEOUT)
-        for task in list(tm._s2s_tool_tasks):
-            task.cancel()
-
-        assert [frame["clientContent"]["turns"][0]["parts"][0]["text"] for frame in gemini._ws.sent] == [
-            "Say exactly this, and nothing else: Thanks for calling, goodbye."
-        ]
 
 
 class TestUserOnlinePrompt:
@@ -937,91 +808,6 @@ class TestToolDispatch:
 
         tm._execute_transfer_call_webhook.assert_not_awaited()
         assert "already in progress" in tm.tools["s2s"].send_function_result.await_args.args[2]
-
-    def _transfer_tm(self):
-        tm = make_tm(tools_params={"transfer_call": {"url": None, "param": {"call_transfer_number": "+15550001"}}})
-        tm.stream_sid = "stream-1"
-        tm.transfer_call_params = None
-        tm.transfer_call_events = []
-        tm._start_api_call_detail = MagicMock(return_value={})
-        tm._finalize_api_call_detail = MagicMock()
-        tm.tools["input"].get_call_sid = MagicMock(return_value="call-1")
-        tm.tools["input"].is_audio_being_played_to_user = MagicMock(return_value=False)
-        return tm
-
-    async def _retry_transfer(self, tm):
-        tm._execute_transfer_call_webhook = AsyncMock()
-        with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
-            await tm._s2s_execute_tool(s2s_events.FunctionCall(name="transfer_call", call_id="c2", arguments="{}"))
-        return json.loads(tm.tools["s2s"].send_function_result.await_args.args[2])["message"]
-
-    async def test_transfer_cancelled_before_its_webhook_can_be_retried(self):
-        tm = self._transfer_tm()
-        with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
-            first = asyncio.create_task(
-                tm._s2s_execute_tool(s2s_events.FunctionCall(name="transfer_call", call_id="c1", arguments="{}"))
-            )
-            await asyncio.sleep(0.05)  # still waiting to POST
-            first.cancel()
-            await asyncio.gather(first, return_exceptions=True)
-
-        assert tm.has_transfer is False
-        assert await self._retry_transfer(tm) == "Transfer initiated; wait silently."
-        tm._execute_transfer_call_webhook.assert_awaited_once()
-
-    async def test_transfer_that_fails_before_its_webhook_can_be_retried(self):
-        tm = self._transfer_tm()
-        tm._execute_transfer_call_webhook = AsyncMock(side_effect=RuntimeError("no call sid"))
-        with patch("bolna.agent_manager.task_manager.convert_to_request_log"):
-            await tm._s2s_execute_tool(s2s_events.FunctionCall(name="transfer_call", call_id="c1", arguments="{}"))
-
-        assert json.loads(tm.tools["s2s"].send_function_result.await_args.args[2])["status"] == "error"
-        assert tm.has_transfer is False
-        assert await self._retry_transfer(tm) == "Transfer initiated; wait silently."
-
-    async def test_transfer_cancelled_after_its_webhook_is_not_sent_again(self):
-        tm = self._transfer_tm()
-        posted = asyncio.Event()
-        never = asyncio.Event()
-
-        class HangingPost:
-            async def __aenter__(self):
-                posted.set()
-                await never.wait()
-
-            async def __aexit__(self, *exc):
-                return False
-
-        class HangingSession:
-            def __init__(self, *args, **kwargs):
-                self.post = MagicMock(return_value=HangingPost())
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc):
-                return False
-
-        real_sleep = asyncio.sleep
-
-        async def no_wait(delay, *args, **kwargs):
-            await real_sleep(0)
-
-        with (
-            patch("bolna.agent_manager.task_manager.asyncio.sleep", no_wait),
-            patch("bolna.agent_manager.task_manager.aiohttp.ClientSession", HangingSession),
-            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
-        ):
-            first = asyncio.create_task(
-                tm._s2s_execute_tool(s2s_events.FunctionCall(name="transfer_call", call_id="c1", arguments="{}"))
-            )
-            await asyncio.wait_for(posted.wait(), timeout=5)
-            first.cancel()
-            await asyncio.gather(first, return_exceptions=True)
-
-        assert tm.has_transfer is True
-        assert await self._retry_transfer(tm) == "Transfer already in progress; wait silently."
-        tm._execute_transfer_call_webhook.assert_not_awaited()
 
     async def test_custom_tool_goes_through_trigger_api(self):
         tm = make_tm(tools_params={"book": {"url": "https://api.example/book", "method": "POST"}})
