@@ -725,6 +725,56 @@ class TestUserOnlinePrompt:
         tm.tools["s2s"].trigger_response.assert_not_awaited()
 
 
+class TestSilenceHangupDuringTool:
+    """A model that cannot speak a filler is silent for as long as its tool runs."""
+
+    def _silent_tm(self, *, can_prompt_during_tool_call):
+        tm = TestUserOnlinePrompt()._make_tm()
+        tm.hang_conversation_after = 10
+        tm.tools["s2s"].can_prompt_during_tool_call = can_prompt_during_tool_call
+        tm._hangup_after_goodbye = AsyncMock()
+        return tm
+
+    async def _run_one_pass(self, tm):
+        tool = asyncio.create_task(asyncio.sleep(30))
+        tm._s2s_tool_tasks = {tool}
+        runner = asyncio.create_task(tm._TaskManager__check_for_completion())
+        await asyncio.wait([runner], timeout=2.5)
+        for task in (runner, tool):
+            task.cancel()
+        await asyncio.gather(runner, tool, return_exceptions=True)
+
+    async def test_a_running_tool_holds_the_hangup_when_no_filler_can_cover_it(self):
+        tm = self._silent_tm(can_prompt_during_tool_call=False)
+        await self._run_one_pass(tm)
+
+        tm._hangup_after_goodbye.assert_not_awaited()
+
+    async def test_a_model_that_speaks_a_filler_keeps_the_hangup(self):
+        tm = self._silent_tm(can_prompt_during_tool_call=True)
+        await self._run_one_pass(tm)
+
+        tm._hangup_after_goodbye.assert_awaited_once_with(HangupReason.INACTIVITY_TIMEOUT)
+
+    async def test_inactivity_counts_from_the_tool_result(self):
+        tm = make_tm(tools_params={"book": {"url": "https://api.example/book"}})
+        tm.language = "en"
+        tm.tools["s2s"].can_prompt_during_tool_call = False
+        tm.last_transmitted_timestamp = time.time() - 30
+        tm._start_api_call_detail = MagicMock(return_value={})
+        tm._finalize_api_call_detail = MagicMock()
+        with (
+            patch("bolna.agent_manager.task_manager.convert_to_request_log"),
+            patch(
+                "bolna.agent_manager.task_manager.trigger_api",
+                new=AsyncMock(return_value={"body": "{}", "status_code": 200}),
+            ),
+        ):
+            await tm._s2s_execute_tool(s2s_events.FunctionCall(name="book", call_id="c1", arguments="{}"))
+
+        assert time.time() - tm.last_transmitted_timestamp < 1
+
+
 class TestToolDispatch:
     async def test_end_call_defers_hangup_until_the_goodbye_finishes(self):
         tm = make_tm()
