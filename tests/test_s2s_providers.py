@@ -701,7 +701,7 @@ class TestGeminiPendingToolCalls:
     def _texts(self, provider):
         return [m["clientContent"]["turns"][0]["parts"][0]["text"] for m in provider._ws.sent if "clientContent" in m]
 
-    async def test_turns_wait_until_every_pending_call_is_answered(self):
+    async def test_turns_wait_until_the_model_has_answered_every_call(self):
         provider = make_gemini()
         provider._ws = FakeWS()
         calls = [{"name": "book", "id": "c1", "args": {}}, {"name": "price", "id": "c2", "args": {}}]
@@ -715,6 +715,9 @@ class TestGeminiPendingToolCalls:
 
         await provider.send_function_result("c2", "price", "{}")
         await provider.commit_function_results()
+        assert self._texts(provider) == []
+
+        await self._receive(provider, [{"serverContent": {"turnComplete": True}}])
         assert [next(iter(m)) for m in provider._ws.sent] == [
             "toolResponse",
             "toolResponse",

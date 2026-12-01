@@ -82,9 +82,11 @@ class GeminiLiveS2S(BaseS2SProvider):
         self._resumption_handle: Optional[str] = None
         self._reconnecting = False
         self._pending_tool_results: list = []
-        # Calls the model is paused on. Any client turn interrupts it and the server cancels them,
-        # so user turns are held until they are answered.
+        # Any client turn interrupts the model: while it is paused on a call the server cancels
+        # that call, and while it answers the result the answer is cut off unheard. User turns
+        # are held through both and sent once the answer's turn completes.
         self._pending_tool_calls: set = set()
+        self._answering_tool_results = False
         self._held_turns: list = []
         self._turn_usage: Optional[S2SUsage] = None
         self._current_response_transcript = ""
@@ -327,6 +329,8 @@ class GeminiLiveS2S(BaseS2SProvider):
                 yield AudioDelta(data=base64.b64decode(inline_data["data"]))
 
             if server_content.get("turnComplete"):
+                self._answering_tool_results = False
+                await self._flush_held_turns()
                 # Backstop for a turn that completed without the model ever answering.
                 caller = self._take_input_transcript()
                 if caller:
@@ -363,10 +367,10 @@ class GeminiLiveS2S(BaseS2SProvider):
         # separate trigger the way OpenAI needs response.create.
         await self._send({"toolResponse": {"functionResponses": responses}})
         self._pending_tool_calls.difference_update(response["id"] for response in responses)
-        await self._flush_held_turns()
+        self._answering_tool_results = True
 
     def wants_tool_filler(self, name: str) -> bool:
-        # A filler is a user turn, so it would be held until the tool's result had already gone out.
+        # A filler is a user turn, so it would be held until the model had already answered the tool.
         return False
 
     async def trigger_response(self, instructions: Optional[str] = None) -> None:
@@ -381,7 +385,7 @@ class GeminiLiveS2S(BaseS2SProvider):
         await self._send_user_turn(f"[The user pressed the keypad digits: {digits}]", opens_turn=False)
 
     async def _send_user_turn(self, text: str, *, opens_turn: bool, hold: bool = True) -> None:
-        if hold and self._pending_tool_calls:
+        if hold and self._holding_turns():
             self._held_turns.append((text, opens_turn))
             return
         if opens_turn:
@@ -390,8 +394,11 @@ class GeminiLiveS2S(BaseS2SProvider):
             {"clientContent": {"turns": [{"role": "user", "parts": [{"text": text}]}], "turnComplete": True}}
         )
 
+    def _holding_turns(self) -> bool:
+        return bool(self._pending_tool_calls) or self._answering_tool_results
+
     async def _flush_held_turns(self) -> None:
-        while self._held_turns and not self._pending_tool_calls:
+        while self._held_turns and not self._holding_turns():
             text, opens_turn = self._held_turns.pop(0)
             await self._send_user_turn(text, opens_turn=opens_turn)
 

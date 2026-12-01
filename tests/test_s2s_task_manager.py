@@ -657,7 +657,7 @@ class TestHangupAndFillerParity:
         ]
         assert "One moment." in openai._ws.sent[0]["response"]["instructions"]
 
-    async def test_dtmf_during_a_gemini_tool_reaches_the_model_after_its_result(self):
+    async def test_dtmf_during_a_gemini_tool_reaches_the_model_after_it_answers(self):
         tm = self._tool_tm()
         gemini = attach_gemini(tm, [{"toolCall": {"functionCalls": [{"name": "book", "id": "c1", "args": {}}]}}])
         [call] = [event async for event in gemini._receive_events_impl()]
@@ -683,6 +683,14 @@ class TestHangupAndFillerParity:
             dtmf.cancel()
 
         assert not tool.cancelled()
+        # Sent now, the keypress would cut off the model's answer to the result before it is heard.
+        assert [next(iter(frame)) for frame in gemini._ws.sent] == ["toolResponse"]
+
+        gemini._ws.frames = [
+            {"serverContent": {"outputTranscription": {"text": "Booked."}}},
+            {"serverContent": {"turnComplete": True}},
+        ]
+        [event async for event in gemini._receive_events_impl()]
         assert [next(iter(frame)) for frame in gemini._ws.sent] == ["toolResponse", "clientContent"]
         assert "42" in gemini._ws.sent[1]["clientContent"]["turns"][0]["parts"][0]["text"]
 
