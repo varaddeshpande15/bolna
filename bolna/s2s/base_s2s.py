@@ -19,8 +19,6 @@ class BaseS2SProvider(ABC):
 
     input_sample_rate: int
     output_sample_rate: int = 24000
-    # Whether trigger_response can run while a tool call awaits its result without cancelling it.
-    can_prompt_during_tool_call: bool = True
 
     def __init__(
         self,
@@ -109,6 +107,14 @@ class BaseS2SProvider(ABC):
     @abstractmethod
     async def disconnect(self) -> None:
         """Close the session."""
+
+    def wants_tool_filler(self, name: str) -> bool:
+        """Whether a filler should be spoken while this tool runs."""
+        return True
+
+    async def trigger_goodbye(self, instructions: str) -> None:
+        """Ask the model to speak the call's goodbye."""
+        await self.trigger_response(instructions=instructions)
 
     async def send_dtmf(self, digits: str) -> None:
         """Forward telephony keypad digits to the model."""

@@ -691,6 +691,55 @@ class TestGeminiClientMessages:
         assert provider._ws.sent == []
 
 
+class TestGeminiPendingToolCalls:
+    """Any client turn interrupts Gemini, and the server cancels the tool calls it was paused on."""
+
+    async def _receive(self, provider, frames):
+        provider._ws.incoming.extend(frames)
+        return [event async for event in provider._receive_events_impl()]
+
+    def _texts(self, provider):
+        return [m["clientContent"]["turns"][0]["parts"][0]["text"] for m in provider._ws.sent if "clientContent" in m]
+
+    async def test_turns_wait_until_every_pending_call_is_answered(self):
+        provider = make_gemini()
+        provider._ws = FakeWS()
+        calls = [{"name": "book", "id": "c1", "args": {}}, {"name": "price", "id": "c2", "args": {}}]
+        await self._receive(provider, [{"toolCall": {"functionCalls": calls}}])
+
+        await provider.send_dtmf("1")
+        await provider.trigger_response(instructions="Are you still there?")
+        await provider.send_function_result("c1", "book", "{}")
+        await provider.commit_function_results()
+        assert self._texts(provider) == []
+
+        await provider.send_function_result("c2", "price", "{}")
+        await provider.commit_function_results()
+        assert [next(iter(m)) for m in provider._ws.sent] == [
+            "toolResponse",
+            "toolResponse",
+            "clientContent",
+            "clientContent",
+        ]
+        assert self._texts(provider) == ["[The user pressed the keypad digits: 1]", "Are you still there?"]
+
+    async def test_a_cancelled_call_releases_held_turns(self):
+        provider = make_gemini()
+        provider._ws = FakeWS()
+        await self._receive(provider, [{"toolCall": {"functionCalls": [{"name": "book", "id": "c1", "args": {}}]}}])
+        await provider.send_dtmf("9")
+        assert provider._ws.sent == []
+
+        await self._receive(provider, [{"toolCallCancellation": {"ids": ["c1"]}}])
+        assert self._texts(provider) == ["[The user pressed the keypad digits: 9]"]
+
+    async def test_turns_go_straight_out_with_no_call_pending(self):
+        provider = make_gemini()
+        provider._ws = FakeWS()
+        await provider.send_dtmf("3")
+        assert self._texts(provider) == ["[The user pressed the keypad digits: 3]"]
+
+
 class TestS2SConfigModel:
     def test_provider_selects_its_config_class(self):
         assert isinstance(

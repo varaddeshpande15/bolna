@@ -41,8 +41,6 @@ class GeminiLiveS2S(BaseS2SProvider):
 
     input_sample_rate = 16000
     output_sample_rate = 24000
-    # A client turn interrupts generation, and the server cancels the paused tool call with it.
-    can_prompt_during_tool_call = False
 
     def __init__(
         self,
@@ -84,6 +82,10 @@ class GeminiLiveS2S(BaseS2SProvider):
         self._resumption_handle: Optional[str] = None
         self._reconnecting = False
         self._pending_tool_results: list = []
+        # Calls the model is paused on. Any client turn interrupts it and the server cancels them,
+        # so user turns are held until they are answered.
+        self._pending_tool_calls: set = set()
+        self._held_turns: list = []
         self._turn_usage: Optional[S2SUsage] = None
         self._current_response_transcript = ""
         self._current_input_transcript = ""
@@ -256,6 +258,7 @@ class GeminiLiveS2S(BaseS2SProvider):
 
             if "toolCall" in message:
                 for call in message["toolCall"].get("functionCalls", []):
+                    self._pending_tool_calls.add(call.get("id", ""))
                     yield FunctionCall(
                         name=call.get("name", ""),
                         call_id=call.get("id", ""),
@@ -264,7 +267,10 @@ class GeminiLiveS2S(BaseS2SProvider):
                 continue
 
             if "toolCallCancellation" in message:
-                yield FunctionCallCancelled(call_ids=message["toolCallCancellation"].get("ids", []))
+                call_ids = message["toolCallCancellation"].get("ids", [])
+                self._pending_tool_calls.difference_update(call_ids)
+                await self._flush_held_turns()
+                yield FunctionCallCancelled(call_ids=call_ids)
                 continue
 
             if "usageMetadata" in message:
@@ -356,23 +362,38 @@ class GeminiLiveS2S(BaseS2SProvider):
         # Gemini resumes generating on its own once the results land, so there is no
         # separate trigger the way OpenAI needs response.create.
         await self._send({"toolResponse": {"functionResponses": responses}})
+        self._pending_tool_calls.difference_update(response["id"] for response in responses)
+        await self._flush_held_turns()
+
+    def wants_tool_filler(self, name: str) -> bool:
+        # A filler is a user turn, so it would be held until the tool's result had already gone out.
+        return False
 
     async def trigger_response(self, instructions: Optional[str] = None) -> None:
-        self._start_turn_clock()
-        text = instructions or "Greet the user as instructed."
+        await self._send_user_turn(instructions or "Greet the user as instructed.", opens_turn=True)
+
+    async def trigger_goodbye(self, instructions: str) -> None:
+        # The call is ending: the goodbye goes out over a pending call, and held turns would cut it short.
+        self._held_turns.clear()
+        await self._send_user_turn(instructions, opens_turn=True, hold=False)
+
+    async def send_dtmf(self, digits: str) -> None:
+        await self._send_user_turn(f"[The user pressed the keypad digits: {digits}]", opens_turn=False)
+
+    async def _send_user_turn(self, text: str, *, opens_turn: bool, hold: bool = True) -> None:
+        if hold and self._pending_tool_calls:
+            self._held_turns.append((text, opens_turn))
+            return
+        if opens_turn:
+            self._start_turn_clock()
         await self._send(
             {"clientContent": {"turns": [{"role": "user", "parts": [{"text": text}]}], "turnComplete": True}}
         )
 
-    async def send_dtmf(self, digits: str) -> None:
-        await self._send(
-            {
-                "clientContent": {
-                    "turns": [{"role": "user", "parts": [{"text": f"[The user pressed the keypad digits: {digits}]"}]}],
-                    "turnComplete": True,
-                }
-            }
-        )
+    async def _flush_held_turns(self) -> None:
+        while self._held_turns and not self._pending_tool_calls:
+            text, opens_turn = self._held_turns.pop(0)
+            await self._send_user_turn(text, opens_turn=opens_turn)
 
     async def disconnect(self) -> None:
         self._closed = True
