@@ -9199,11 +9199,8 @@ class TaskManager(BaseManager):
 
     def _s2s_tool_waits_in_silence(self) -> bool:
         """A tool is running on an s2s model that cannot speak a filler over it; the stall backstop still bounds it."""
-        return (
-            self.__is_s2s()
-            and not self.tools["s2s"].can_prompt_during_tool_call
-            and any(not task.done() for task in self._s2s_tool_tasks)
-        )
+        tool_running = any(not task.done() for task in getattr(self, "_s2s_tool_tasks", ()))
+        return tool_running and not self.tools["s2s"].can_prompt_during_tool_call
 
     def _pipeline_busy(self, audio_playing):
         """True while the agent is speaking or about to: response_in_pipeline can read False in the gap between a response's synth push and its first audio chunk, so _synthesis_awaiting_first_audio covers it."""
