@@ -49,9 +49,21 @@ def _task_manager(monkeypatch, synthesizer, constructed=None):
             "llm_agent": None,
         }
     }
-    tm._TaskManager__pool_leg_kwargs = TaskManager._TaskManager__pool_leg_kwargs.__get__(tm, TaskManager)
-    tm._TaskManager__static_audio_identity = TaskManager._TaskManager__static_audio_identity.__get__(tm, TaskManager)
-    tm._TaskManager__mulaw_wire = TaskManager._TaskManager__mulaw_wire.__get__(tm, TaskManager)
+    tm.unhealthy_providers = {}
+    tm.fixed_line_voices = {}
+    for name in (
+        "__pool_leg_kwargs",
+        "__start_on_healthy",
+        "__build_synthesizer_leg",
+        "__synthesizer_fallback_entries",
+        "__set_synthesizer_identity",
+        "__leg_static_identity",
+        "__plays_at_web_rate",
+        "__leg_voice_identity",
+        "__static_audio_identity",
+        "__mulaw_wire",
+    ):
+        setattr(tm, f"_TaskManager{name}", getattr(TaskManager, f"_TaskManager{name}").__get__(tm, TaskManager))
     tm._static_clip_to_wire = TaskManager._static_clip_to_wire
     TaskManager._TaskManager__setup_synthesizer.__get__(tm, TaskManager)()
     return tm
